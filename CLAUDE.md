@@ -24,12 +24,16 @@ No test harness is configured. AGENTS.md suggests Vitest + Testing Library if te
 `src/App.jsx` is the only route. It renders one of five "pages" based on `appState.activePage` (persisted to `localStorage`):
 
 - `xcstrings` — `XCStringsPage` (translate `.xcstrings` files locally)
-- `appstore` — `components/appstore/` (App Store Connect integration)
+- `appstore` — `components/appstore/` (App Store Connect: localizations, screenshots, ASO keywords, and in-app events)
 - `googleplay` — `components/googleplay/` (Google Play Console integration)
 - `screenshots` — `components/ScreenshotMaker/` (device-frame screenshot generator)
 - `subscriptions` — `SubscriptionManager` (GDP-adjusted IAP pricing)
 
 The `screenshots` page is kept mounted but hidden when inactive (Three.js renderer state is expensive to rebuild); all other pages unmount when inactive.
+
+Before any page renders, a `WelcomeScreen` gates the app on first load per session (`sessionStorage` key `WELCOME_SHOWN_KEY`). In dev only (`import.meta.env.DEV`), `DemoShowcase` mounts to drive feature dialogs for README screenshots via `?demo=…`.
+
+Note: the project/repo is "StoreLocalizer" (README) but the npm package name is `xcstrings-localizer` — they refer to the same app.
 
 ### State lives in top-level hooks, props flow down
 
@@ -40,13 +44,22 @@ The `screenshots` page is kept mounted but hidden when inactive (Three.js render
 - `useTranslationEditor` — editor UI state (filter, search, pagination, edit dialog) built on top of `useTranslation`'s data.
 - `useScreenshotData` — derives a `localizationPayload` from `xcstringsData` for the screenshot generator.
 
-`useAppStoreConnect` and `useGooglePlayConnect` are page-local (instantiated inside `components/appstore/index.jsx` and `components/googleplay/index.jsx`), not shared.
+`appState.appCompeteConfig` (AppCompete API token for live ASO data) is also threaded through `useAppState` and persisted under `APPCOMPETE_CONFIG_KEY`.
+
+Page-local hooks (instantiated inside the page components, not shared at the top level):
+- `useAppStoreConnect` / `useGooglePlayConnect` — ASC and GP connection + data state.
+- `useAppEvents` (`src/hooks/useAppEvents.js`) — ASC in-app events CRUD + per-locale event localization translation, used by `components/appstore/`.
+- `useAscTranslationPrompt` (`src/hooks/useAscTranslationPrompt.js`) — manages per-section custom translation prompts (events vs. version metadata) and migrates the legacy single-string prompt keys.
+
+All `localStorage`/`sessionStorage` key names live in `src/constants.js` (also exports `ITEMS_PER_PAGE` and `isLocalEnvironment()`, which gates Astro to dev/Tauri). Use those constants rather than hard-coding key strings.
 
 ### Service layer separates API/network from UI
 
 `src/services/` holds all external calls; components should never `fetch` directly:
 
-- `appStoreConnectService.js` — JWT signing with `jose` + every ASC endpoint (apps, versions, localizations, screenshots, ASO). Exports `ASC_LOCALES` (canonical locale list). Token is ES256-signed client-side and cached in `sessionStorage` with credential hash for ~19 min.
+- `appStoreConnectService.js` — JWT signing with `jose` + every ASC endpoint (apps, versions, localizations, screenshots, ASO). Exports `ASC_LOCALES` (canonical locale list) and `apiRequest`/`generateToken` reused by other ASC services. Token is ES256-signed client-side and cached in `sessionStorage` with credential hash for ~19 min.
+- `appStoreEventsService.js` — ASC in-app events endpoints, built on `appStoreConnectService`'s `apiRequest`. Exports event field limits/enums (`EVENT_LOCALIZATION_LIMITS`, `EVENT_BADGES`, `EVENT_PRIORITIES`, `EVENT_PURPOSES`).
+- `appCompeteService.js` — AppCompete MCP client (Rank Tracker / ASO) over Streamable HTTP JSON-RPC at `appcompete.com/api/mcp`; handles both JSON and SSE responses. Routed through the `/api/appcompete/*` proxy in the browser, direct in Tauri.
 - `googlePlayService.js` — OAuth2 JWT-bearer for service accounts, edit-session workflow (create edit → mutate → commit).
 - `translationService.js` — multi-provider AI translation (OpenAI, Azure OpenAI, AWS Bedrock, GitHub Models, …). Exports `PROVIDERS` registry, `SUPPORTED_LANGUAGES`, `translateStrings` (batched + concurrent: `DEFAULT_TEXTS_PER_BATCH=5`, `DEFAULT_CONCURRENT_REQUESTS=10`).
 - `subscriptionService.js` / `subscriptionPricingService.js` / `subscriptionTranslationService.js` — IAP CRUD, GDP-adjusted price recommendations, localized display name translation.
@@ -62,8 +75,8 @@ When adding a new ASC or GP endpoint, extend the service module and surface it t
 
 App Store Connect and Google Play APIs both block browser CORS, so all calls go through a proxy. Three modes, switched automatically:
 
-1. **Dev** — Vite proxies in `vite.config.js`: `/api/appstoreconnect/*` → `api.appstoreconnect.apple.com`, `/api/googleplay/androidpublisher/*` → `androidpublisher.googleapis.com`, plus `/api/itunes` and `/api/astro`. There is also a custom Vite middleware (`playstoreScraperPlugin`) that fetches the Play Store HTML for developer-ID app discovery (`/api/googleplay/playstore/dev/:id`).
-2. **Production web** — Cloudflare Worker in `worker/index.js` (deployed via `wrangler.proxy.jsonc`). Same path routing as dev, plus origin allowlist (`localizer.fayhe.com`, `xcstrings-localizer.pages.dev`). Site reads `VITE_ASC_PROXY_URL` / `VITE_GP_PROXY_URL` and prepends them; if unset, falls back to the relative `/api/*` paths (so dev keeps working).
+1. **Dev** — Vite proxies in `vite.config.js`: `/api/appstoreconnect/*` → `api.appstoreconnect.apple.com`, `/api/googleplay/androidpublisher/*` → `androidpublisher.googleapis.com`, `/api/appcompete/*` → `appcompete.com/api`, plus `/api/itunes` and `/api/astro`. There is also a custom Vite middleware (`playstoreScraperPlugin`) that fetches the Play Store HTML for developer-ID app discovery (`/api/googleplay/playstore/dev/:id`).
+2. **Production web** — Cloudflare Worker in `worker/index.js` (deployed via `wrangler.proxy.jsonc`). Same path routing as dev (including `/appcompete/*` and `/playstore/*`), plus an origin allowlist (`ALLOWED_ORIGINS`). Site reads `VITE_ASC_PROXY_URL` / `VITE_GP_PROXY_URL` and prepends them; if unset, falls back to the relative `/api/*` paths (so dev keeps working).
 3. **Tauri desktop** — `src-tauri/` wraps the Vite build; ASC/GP calls can go direct (no CORS in a webview), but the same proxy paths still work.
 
 When changing proxy behavior, update **both** `vite.config.js` (dev) and `worker/index.js` (prod) to keep them in sync.
